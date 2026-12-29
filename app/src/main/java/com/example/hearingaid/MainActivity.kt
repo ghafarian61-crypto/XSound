@@ -14,6 +14,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -27,6 +28,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.sqrt
 
@@ -41,6 +43,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvGateLabel: TextView
     private lateinit var seekGateDb: SeekBar
+    private lateinit var tvDenoiseLabel: TextView
+    private lateinit var seekDenoise: SeekBar
     private lateinit var btnSelectMics: Button
     private lateinit var btnToggleMaster: Button
 
@@ -51,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private data class MicStream(
         val deviceId: Int,
         val record: AudioRecord,
+        val suppressor: NoiseSuppressor?,
         val buffer: ShortArray
     )
 
@@ -61,7 +66,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isRunning = false
     @Volatile private var isWiredHeadsetConnected = false
     @Volatile private var gainFactor = 2f
-    @Volatile private var noiseGateDb = 5f
+    @Volatile private var noiseGateDb = 15f
+    @Volatile private var denoiseStrength = 0.7f
     @Volatile private var masterMuted = false
     @Volatile private var routingDirty = false
 
@@ -132,7 +138,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun addExtraControls() {
         val root = tvMicInfo.parent as? LinearLayout ?: return
-        root.setPadding(24, 16, 24, 48)
+        root.setPadding(24, 16, 24, 56)
 
         val micIndex = root.indexOfChild(tvMicInfo)
         val micRow = LinearLayout(this).apply {
@@ -175,7 +181,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(micRow, (micIndex + 1).coerceAtMost(root.childCount))
 
         tvGateLabel = TextView(this).apply {
-            text = "Noise Gate (0-100 dB): ${noiseGateDb.toInt()} dB"
+            text = "Soft Gate Threshold: ${noiseGateDb.toInt()} dB"
             setTextColor(Color.WHITE)
             textSize = 17f
             layoutParams = LinearLayout.LayoutParams(
@@ -190,11 +196,38 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 8; bottomMargin = 24 }
+            ).apply { topMargin = 8 }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     noiseGateDb = progress.toFloat()
-                    tvGateLabel.text = "Noise Gate (0-100 dB): ${progress} dB"
+                    tvGateLabel.text = "Soft Gate Threshold: ${progress} dB"
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+
+        tvDenoiseLabel = TextView(this).apply {
+            text = "Speech Clean / Denoise: ${(denoiseStrength * 100).toInt()}%"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 14 }
+        }
+
+        seekDenoise = SeekBar(this).apply {
+            max = 100
+            progress = (denoiseStrength * 100).toInt()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 8; bottomMargin = 24 }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    denoiseStrength = progress / 100f
+                    tvDenoiseLabel.text = "Speech Clean / Denoise: ${progress}%"
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
@@ -205,6 +238,8 @@ class MainActivity : AppCompatActivity() {
         val insertPos = if (gainIndex >= 0) (gainIndex + 1).coerceAtMost(root.childCount) else root.childCount
         root.addView(tvGateLabel, insertPos)
         root.addView(seekGateDb, (insertPos + 1).coerceAtMost(root.childCount))
+        root.addView(tvDenoiseLabel, (insertPos + 2).coerceAtMost(root.childCount))
+        root.addView(seekDenoise, (insertPos + 3).coerceAtMost(root.childCount))
     }
 
     private fun micTypeName(type: Int): String = when (type) {
@@ -331,6 +366,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun attachNoiseSuppressor(record: AudioRecord): NoiseSuppressor? {
+        return try {
+            if (NoiseSuppressor.isAvailable()) {
+                val ns = NoiseSuppressor.create(record.audioSessionId)
+                ns?.enabled = true
+                ns
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun createRecordForSource(
         source: Int,
         sampleRate: Int,
@@ -378,15 +425,16 @@ class MainActivity : AppCompatActivity() {
                 MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize, null
             )
             if (fallback != null) {
-                created.add(MicStream(-1, fallback, ShortArray(bufferSize / 2)))
+                val ns = attachNoiseSuppressor(fallback)
+                created.add(MicStream(-1, fallback, ns, ShortArray(bufferSize / 2)))
             }
             return created
         }
 
         val sourcesToTry = listOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.CAMCORDER,
-            MediaRecorder.AudioSource.UNPROCESSED
+            MediaRecorder.AudioSource.CAMCORDER
         )
 
         for ((idx, device) in selectedDevices.withIndex()) {
@@ -397,7 +445,8 @@ class MainActivity : AppCompatActivity() {
                 if (opened != null) break
             }
             if (opened != null) {
-                created.add(MicStream(device.id, opened, ShortArray(bufferSize / 2)))
+                val ns = attachNoiseSuppressor(opened)
+                created.add(MicStream(device.id, opened, ns, ShortArray(bufferSize / 2)))
             }
         }
 
@@ -406,7 +455,8 @@ class MainActivity : AppCompatActivity() {
                 MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize, selectedDevices.first()
             )
             if (fallback != null) {
-                created.add(MicStream(selectedDevices.first().id, fallback, ShortArray(bufferSize / 2)))
+                val ns = attachNoiseSuppressor(fallback)
+                created.add(MicStream(selectedDevices.first().id, fallback, ns, ShortArray(bufferSize / 2)))
             }
         }
 
@@ -414,7 +464,7 @@ class MainActivity : AppCompatActivity() {
         val openedCount = created.size
         runOnUiThread {
             if (requested > 1 && openedCount < requested) {
-                updateMicSummary("HAL single-stream limit: $openedCount/$requested")
+                updateMicSummary("HAL limit: $openedCount/$requested")
             } else {
                 updateMicSummary()
             }
@@ -424,6 +474,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun releaseInputStreams(streams: List<MicStream>) {
         for (s in streams) {
+            try { s.suppressor?.release() } catch (_: Exception) {}
             try { s.record.stop() } catch (_: Exception) {}
             try { s.record.release() } catch (_: Exception) {}
         }
@@ -470,9 +521,23 @@ class MainActivity : AppCompatActivity() {
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
+        // Coefficients for speech band-pass (HPF ~300Hz, LPF ~3800Hz)
+        val dt = 1.0 / sampleRate
+        val rcHp = 1.0 / (2.0 * PI * 300.0)
+        val alphaHp = rcHp / (rcHp + dt)
+
+        val rcLp = 1.0 / (2.0 * PI * 3800.0)
+        val alphaLp = dt / (rcLp + dt)
+
         recordingThread = Thread {
             val mixedSum = IntArray(bufferSize / 2)
             val outputBuffer = ShortArray(bufferSize / 2)
+
+            var hpPrevIn = 0.0
+            var hpPrevOut = 0.0
+            var lpPrevOut = 0.0
+            var smoothGateGain = 0.0
+            var noiseFloorRms = 40.0
 
             while (isRunning) {
                 if (routingDirty) {
@@ -511,12 +576,12 @@ class MainActivity : AppCompatActivity() {
                 if (framesRead > 0) {
                     val divisor = contributingStreams.coerceAtLeast(1)
                     var energySum = 0.0
+                    val rawFrame = DoubleArray(framesRead)
+
                     for (i in 0 until framesRead) {
-                        val mixedSample = (mixedSum[i] / divisor)
-                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        outputBuffer[i] = mixedSample.toShort()
-                        val d = mixedSample.toDouble()
-                        energySum += d * d
+                        val mixed = (mixedSum[i] / divisor).toDouble()
+                        rawFrame[i] = mixed
+                        energySum += mixed * mixed
                     }
 
                     val rms = sqrt(energySum / framesRead)
@@ -524,22 +589,62 @@ class MainActivity : AppCompatActivity() {
                         (20.0 * log10(rms)).toFloat().coerceIn(0f, 100f)
                     } else 0f
 
-                    val currentGain = gainFactor
                     val gateThreshold = noiseGateDb
-                    val passGate = db >= gateThreshold
-                    val playOut = isWiredHeadsetConnected && !masterMuted && passGate
+                    val cleanAmount = denoiseStrength.coerceIn(0f, 1f)
 
-                    if (playOut) {
-                        for (i in 0 until framesRead) {
-                            val amplified = (outputBuffer[i].toDouble() * currentGain).toInt()
-                            outputBuffer[i] = amplified
-                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                .toShort()
+                    // Adapt background floor slowly during quieter frames
+                    if (db < gateThreshold + 6f) {
+                        noiseFloorRms = noiseFloorRms * 0.96 + rms * 0.04
+                    }
+
+                    // Soft expander target gain (avoids hard chopping)
+                    val targetGateGain = when {
+                        masterMuted || !isWiredHeadsetConnected -> 0.0
+                        db >= gateThreshold -> 1.0
+                        db >= gateThreshold - 10f -> 0.12 * (1.0 - cleanAmount * 0.7)
+                        else -> 0.03 * (1.0 - cleanAmount)
+                    }
+
+                    val smoothCoeff = if (targetGateGain > smoothGateGain) 0.35 else 0.08
+                    smoothGateGain += (targetGateGain - smoothGateGain) * smoothCoeff
+
+                    val currentGain = gainFactor.toDouble()
+                    val floorSubtraction = noiseFloorRms * 0.35 * cleanAmount
+
+                    for (i in 0 until framesRead) {
+                        val x = rawFrame[i]
+
+                        // High-pass filter (removes wind/rumble)
+                        val hp = alphaHp * (hpPrevOut + x - hpPrevIn)
+                        hpPrevIn = x
+                        hpPrevOut = hp
+
+                        // Low-pass filter (reduces harsh air hiss)
+                        val lp = lpPrevOut + alphaLp * (hp - lpPrevOut)
+                        lpPrevOut = lp
+
+                        // Blend raw and band-limited speech signal
+                        val filtered = x * (1.0 - cleanAmount) + lp * cleanAmount
+
+                        // Light floor attenuation during quiet moments
+                        val attenuated = if (rms < noiseFloorRms * 1.4 && cleanAmount > 0.05f) {
+                            filtered * (1.0 - (floorSubtraction / (rms + 1.0)).coerceIn(0.0, 0.75))
+                        } else {
+                            filtered
                         }
+
+                        val finalSample = (attenuated * smoothGateGain * currentGain)
+                            .toInt()
+                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        outputBuffer[i] = finalSample.toShort()
+                    }
+
+                    if (isWiredHeadsetConnected && !masterMuted) {
                         audioTrack?.write(outputBuffer, 0, framesRead)
                     }
 
                     if (powerManager.isInteractive) {
+                        val passGate = db >= gateThreshold
                         runOnUiThread {
                             gaugeView.setDecibels(db)
                             tvDbValue.text = "${db.toInt()} dB"

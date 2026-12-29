@@ -134,9 +134,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun micTypeName(type: Int): String = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_MIC -> "میکروفون داخلی"
-        AudioDeviceInfo.TYPE_CAMCORDER -> "میکروفون فیلم‌برداری"
         AudioDeviceInfo.TYPE_TELEPHONY -> "میکروفون مکالمه"
         AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "میکروفون USB"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "میکروفون بلوتوث"
         else -> "ورودی ($type)"
     }
 
@@ -149,7 +149,7 @@ class MainActivity : AppCompatActivity() {
             }
             val current = candidateMics.firstOrNull { it.id == selectedMicId }
             val label = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "یافت نشد"
-            tvMicInfo.text = "میکروفون‌های بدنه: ${candidateMics.size} | فعال: $label"
+            tvMicInfo.text = "میکروفون‌های بدنه: ${candidateMics.size} \vert{} فعال: $label"
         }
     }
 
@@ -159,7 +159,7 @@ class MainActivity : AppCompatActivity() {
 
         val items = candidateMics.map { mic ->
             val mark = if (mic.id == selectedMicId) " [فعال]" else ""
-            "${micTypeName(mic.type)} (ID: ${mic.id}, addr: ${mic.address.ifEmpty { "-" }})$mark"
+            "${micTypeName(mic.type)} (ID:${mic.id}, addr: ${mic.address.ifEmpty { "-" }})$mark"
         }.toTypedArray()
 
         AlertDialog.Builder(this)
@@ -179,8 +179,8 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val current = candidateMics.firstOrNull { it.id == selectedMicId }
             val name = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "نامشخص"
-            val base = "میکروفون‌ها: ${candidateMics.size} | $name"
-            tvMicInfo.text = if (extraStatus != null) "$base | $extraStatus" else base
+            val base = "میکروفون‌ها: ${candidateMics.size} \vert{}$name"
+            tvMicInfo.text = if (extraStatus != null) "$base \vert{}$extraStatus" else base
         }
     }
 
@@ -262,122 +262,4 @@ class MainActivity : AppCompatActivity() {
             != PackageManager.PERMISSION_GRANTED
         ) return
 
-        val sampleRate = 44100
-        val channelIn = AudioFormat.CHANNEL_IN_MONO
-        val channelOut = AudioFormat.CHANNEL_OUT_MONO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-
-        val minRecBuf = AudioRecord.getMinBufferSize(sampleRate, channelIn, encoding)
-        val minTrackBuf = AudioTrack.getMinBufferSize(sampleRate, channelOut, encoding)
-        val bufferSize = maxOf(minRecBuf, minTrackBuf, 1024)
-
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate, channelIn, encoding, bufferSize
-        )
-        applySelectedMicRouting()
-
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(encoding)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelOut)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        audioRecord?.startRecording()
-        audioTrack?.play()
-        isRunning = true
-
-        recordingThread = Thread {
-            val buffer = ShortArray(bufferSize / 2)
-            val outputBuffer = ShortArray(bufferSize / 2)
-
-            while (isRunning) {
-                val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
-                if (read > 0) {
-                    var sum = 0.0
-                    val currentGain = gainFactor
-                    val playOut = isWiredHeadsetConnected && !micMutedByUser
-
-                    for (i in 0 until read) {
-                        val sample = if (micMutedByUser) 0.0 else buffer[i].toDouble()
-                        sum += sample * sample
-
-                        if (playOut) {
-                            var amplified = (sample * currentGain).toInt()
-                            if (amplified > Short.MAX_VALUE) amplified = Short.MAX_VALUE.toInt()
-                            if (amplified < Short.MIN_VALUE) amplified = Short.MIN_VALUE.toInt()
-                            outputBuffer[i] = amplified.toShort()
-                        } else {
-                            outputBuffer[i] = 0
-                        }
-                    }
-
-                    if (playOut) {
-                        audioTrack?.write(outputBuffer, 0, read)
-                    }
-
-                    val rms = sqrt(sum / read)
-                    val db = if (rms > 1.0) {
-                        (20.0 * log10(rms)).toFloat().coerceIn(0f, 100f)
-                    } else 0f
-
-                    runOnUiThread {
-                        gaugeView.setDecibels(db)
-                        tvDbValue.text = "${db.toInt()} dB"
-                        tvDbValue.setTextColor(
-                            when {
-                                db < 35 -> Color.parseColor("#00E676")
-                                db < 65 -> Color.parseColor("#FFEA00")
-                                db < 80 -> Color.parseColor("#FF9100")
-                                else -> Color.parseColor("#FF1744")
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        recordingThread?.start()
-    }
-
-    private fun stopAudioEngine() {
-        isRunning = false
-        try {
-            recordingThread?.join(500)
-        } catch (_: InterruptedException) {}
-        audioRecord?.stop()
-        audioRecord?.release()
-        audioRecord = null
-        audioTrack?.stop()
-        audioTrack?.release()
-        audioTrack = null
-    }
-
-    override fun onResume() {
-        super.onResume()
-        registerReceiver(headsetReceiver, IntentFilter(AudioManager.ACTION_HEADSET_PLUG))
-        checkInitialHeadsetState()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startAudioEngine()
-        }
-    }
-
-    override fun onPause() {
-        super.onPause()
-        try { unregisterReceiver(headsetReceiver) } catch (_: Exception) {}
-        stopAudioEngine()
-    }
-}
+        val sampleRate = 

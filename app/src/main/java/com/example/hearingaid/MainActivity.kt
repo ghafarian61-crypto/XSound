@@ -16,6 +16,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -36,22 +37,34 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvGainLabel: TextView
     private lateinit var seekGain: SeekBar
 
+    private lateinit var tvGateLabel: TextView
+    private lateinit var seekGateDb: SeekBar
+    private lateinit var btnSelectMics: Button
+    private lateinit var btnToggleMaster: Button
+
     private lateinit var audioManager: AudioManager
-    private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var recordingThread: Thread? = null
+
+    private data class MicStream(
+        val deviceId: Int,
+        val record: AudioRecord,
+        val buffer: ShortArray
+    )
+
+    private var activeStreams: List<MicStream> = emptyList()
+    private var candidateMics: List<AudioDeviceInfo> = emptyList()
+    private val enabledMicIds = LinkedHashSet<Int>()
 
     @Volatile private var isRunning = false
     @Volatile private var isWiredHeadsetConnected = false
     @Volatile private var gainFactor = 2f
-
-    private var candidateMics: List<AudioDeviceInfo> = emptyList()
-    private var selectedMicId: Int? = null
-    private var micMutedByUser = false
-    private lateinit var btnSelectMic: Button
-    private lateinit var btnToggleMic: Button
+    @Volatile private var noiseGateDb = 5f
+    @Volatile private var masterMuted = false
+    @Volatile private var routingDirty = false
 
     private val permissionCode = 1001
+    private var receiverRegistered = false
 
     private val headsetReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -59,9 +72,8 @@ class MainActivity : AppCompatActivity() {
                 val state = intent.getIntExtra("state", -1)
                 isWiredHeadsetConnected = (state == 1)
                 updateHeadsetUI()
-                if (isRunning) {
-                    applySelectedMicRouting()
-                }
+                refreshCandidateMics()
+                routingDirty = true
             }
         }
     }
@@ -79,8 +91,10 @@ class MainActivity : AppCompatActivity() {
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        addMicControlsToLayout()
+        addExtraControls()
         refreshCandidateMics()
+        registerHeadsetReceiverIfNeeded()
+        checkInitialHeadsetState()
 
         seekGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -94,48 +108,80 @@ class MainActivity : AppCompatActivity() {
         checkPermissionAndStart()
     }
 
-    private fun addMicControlsToLayout() {
+    private fun addExtraControls() {
         val root = tvMicInfo.parent as? LinearLayout ?: return
-        val index = root.indexOfChild(tvMicInfo)
+        val micIndex = root.indexOfChild(tvMicInfo)
 
-        val row = LinearLayout(this).apply {
+        val micRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 16 }
+            ).apply { topMargin = 14 }
         }
 
-        btnSelectMic = Button(this).apply {
-            text = "Select Mic"
+        btnSelectMics = Button(this).apply {
+            text = "Mics (Multi)"
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#263238"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = 8
             }
-            setOnClickListener { showMicPickerDialog() }
+            setOnClickListener { showMultiMicDialog() }
         }
 
-        btnToggleMic = Button(this).apply {
-            text = "Mute Mic"
+        btnToggleMaster = Button(this).apply {
+            text = "Mute All"
             setTextColor(Color.BLACK)
             setBackgroundColor(Color.parseColor("#00E676"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = 8
             }
             setOnClickListener {
-                micMutedByUser = !micMutedByUser
-                btnToggleMic.text = if (micMutedByUser) "Unmute Mic" else "Mute Mic"
-                btnToggleMic.setBackgroundColor(
-                    if (micMutedByUser) Color.parseColor("#FF5252") else Color.parseColor("#00E676")
+                masterMuted = !masterMuted
+                btnToggleMaster.text = if (masterMuted) "Unmute All" else "Mute All"
+                btnToggleMaster.setBackgroundColor(
+                    if (masterMuted) Color.parseColor("#FF5252") else Color.parseColor("#00E676")
                 )
-                updateMicCountLabel(if (micMutedByUser) "MUTED" else "ACTIVE")
+                updateMicSummary()
             }
         }
 
-        row.addView(btnSelectMic)
-        row.addView(btnToggleMic)
-        root.addView(row, (index + 1).coerceAtMost(root.childCount))
+        micRow.addView(btnSelectMics)
+        micRow.addView(btnToggleMaster)
+        root.addView(micRow, (micIndex + 1).coerceAtMost(root.childCount))
+
+        tvGateLabel = TextView(this).apply {
+            text = "Noise Gate (Mute below): ${noiseGateDb.toInt()} dB"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 20 }
+        }
+
+        seekGateDb = SeekBar(this).apply {
+            max = 100
+            progress = noiseGateDb.toInt()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 8 }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    noiseGateDb = progress.toFloat()
+                    tvGateLabel.text = "Noise Gate (Mute below): ${progress} dB"
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+
+        val gainIndex = root.indexOfChild(seekGain)
+        val insertPos = if (gainIndex >= 0) (gainIndex + 1).coerceAtMost(root.childCount) else root.childCount
+        root.addView(tvGateLabel, insertPos)
+        root.addView(seekGateDb, (insertPos + 1).coerceAtMost(root.childCount))
     }
 
     private fun micTypeName(type: Int): String = when (type) {
@@ -148,67 +194,67 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshCandidateMics() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            candidateMics = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .filter { it.type != AudioDeviceInfo.TYPE_WIRED_HEADSET }
-            if (selectedMicId == null || candidateMics.none { it.id == selectedMicId }) {
-                selectedMicId = candidateMics.firstOrNull()?.id
+            val allInputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            candidateMics = allInputs.filter {
+                it.type != AudioDeviceInfo.TYPE_WIRED_HEADSET
             }
-            val current = candidateMics.firstOrNull { it.id == selectedMicId }
-            val label = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "NONE"
-            tvMicInfo.text = "Body mics: ${candidateMics.size} | Active: $label"
+            val validIds = candidateMics.map { it.id }.toSet()
+            enabledMicIds.retainAll(validIds)
+            if (enabledMicIds.isEmpty() && candidateMics.isNotEmpty()) {
+                enabledMicIds.add(candidateMics.first().id)
+            }
         }
+        updateMicSummary()
     }
 
-    private fun showMicPickerDialog() {
+    private fun updateMicSummary(extra: String? = null) {
+        val total = candidateMics.size
+        val activeCount = enabledMicIds.size
+        val stateText = if (masterMuted) "MUTED" else "ACTIVE"
+        val suffix = if (extra != null) " | $extra" else ""
+        tvMicInfo.text = "Mics: $total | Selected: $activeCount | $stateText$suffix"
+    }
+
+    private fun showMultiMicDialog() {
         refreshCandidateMics()
         if (candidateMics.isEmpty()) return
 
-        val items = candidateMics.map { mic ->
-            val mark = if (mic.id == selectedMicId) " [ACTIVE]" else ""
+        val labels = candidateMics.map { mic ->
             val addr = if (mic.address.isEmpty()) "-" else mic.address
-            "${micTypeName(mic.type)} (ID: ${mic.id}, addr: $addr)$mark"
+            "${micTypeName(mic.type)} #${mic.id} ($addr)"
         }.toTypedArray()
 
+        val checked = BooleanArray(candidateMics.size) { i ->
+            enabledMicIds.contains(candidateMics[i].id)
+        }
+
         AlertDialog.Builder(this)
-            .setTitle("Select Body Mic (No Headset)")
-            .setItems(items) { _, which ->
-                val chosen = candidateMics[which]
-                selectedMicId = chosen.id
-                micMutedByUser = false
-                btnToggleMic.text = "Mute Mic"
-                btnToggleMic.setBackgroundColor(Color.parseColor("#00E676"))
-                applySelectedMicRouting()
+            .setTitle("Toggle Mics (Multi-select)")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                val id = candidateMics[which].id
+                if (isChecked) {
+                    enabledMicIds.add(id)
+                } else {
+                    enabledMicIds.remove(id)
+                }
             }
+            .setPositiveButton("Apply") { _, _ ->
+                masterMuted = enabledMicIds.isEmpty()
+                btnToggleMaster.text = if (masterMuted) "Unmute All" else "Mute All"
+                btnToggleMaster.setBackgroundColor(
+                    if (masterMuted) Color.parseColor("#FF5252") else Color.parseColor("#00E676")
+                )
+                routingDirty = true
+                updateMicSummary()
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun updateMicCountLabel(extraStatus: String? = null) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val current = candidateMics.firstOrNull { it.id == selectedMicId }
-            val name = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "UNKNOWN"
-            val base = "Mics: ${candidateMics.size} | $name"
-            tvMicInfo.text = if (extraStatus != null) "$base | $extraStatus" else base
-        }
-    }
-
-    private fun applySelectedMicRouting(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
-        refreshCandidateMics()
-        val record = audioRecord ?: return false
-
-        val targetMic = candidateMics.firstOrNull { it.id == selectedMicId }
-            ?: candidateMics.firstOrNull()
-
-        return if (targetMic != null) {
-            selectedMicId = targetMic.id
-            val ok = record.setPreferredDevice(targetMic)
-            runOnUiThread {
-                updateMicCountLabel(if (ok) "LOCKED" else "REJECTED")
-            }
-            ok
-        } else {
-            runOnUiThread { updateMicCountLabel("NOT_FOUND") }
-            false
+    private fun registerHeadsetReceiverIfNeeded() {
+        if (!receiverRegistered) {
+            registerReceiver(headsetReceiver, IntentFilter(AudioManager.ACTION_HEADSET_PLUG))
+            receiverRegistered = true
         }
     }
 
@@ -254,12 +300,80 @@ class MainActivity : AppCompatActivity() {
     private fun updateHeadsetUI() {
         runOnUiThread {
             if (isWiredHeadsetConnected) {
-                tvHeadsetStatus.text = "3.5mm connected - Output: Headset, Input: Body"
+                tvHeadsetStatus.text = "3.5mm connected - Output: Headset, Input: Selected Mics"
                 tvHeadsetStatus.setTextColor(Color.parseColor("#00E676"))
             } else {
                 tvHeadsetStatus.text = "3.5mm disconnected - Output muted"
                 tvHeadsetStatus.setTextColor(Color.parseColor("#FF5252"))
             }
+        }
+    }
+
+    private fun buildInputStreams(sampleRate: Int, channelIn: Int, encoding: Int, bufferSize: Int): List<MicStream> {
+        val created = ArrayList<MicStream>()
+        val selectedDevices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            candidateMics.filter { enabledMicIds.contains(it.id) }
+        } else {
+            emptyList()
+        }
+
+        if (selectedDevices.isEmpty()) {
+            val fallback = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
+            if (fallback.state == AudioRecord.STATE_INITIALIZED) {
+                fallback.startRecording()
+                created.add(MicStream(-1, fallback, ShortArray(bufferSize / 2)))
+            } else {
+                fallback.release()
+            }
+            return created
+        }
+
+        for (device in selectedDevices) {
+            try {
+                val rec = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
+                    continue
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    rec.setPreferredDevice(device)
+                }
+                rec.startRecording()
+                created.add(MicStream(device.id, rec, ShortArray(bufferSize / 2)))
+            } catch (_: Exception) {
+                // Some HALs allow only one concurrent AudioRecord stream.
+            }
+        }
+
+        if (created.isEmpty()) {
+            val fallback = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
+            if (fallback.state == AudioRecord.STATE_INITIALIZED) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    fallback.setPreferredDevice(selectedDevices.first())
+                }
+                fallback.startRecording()
+                created.add(MicStream(selectedDevices.first().id, fallback, ShortArray(bufferSize / 2)))
+            } else {
+                fallback.release()
+            }
+        }
+
+        val requested = selectedDevices.size
+        val opened = created.size
+        runOnUiThread {
+            if (requested > 1 && opened < requested) {
+                updateMicSummary("HAL limit: $opened/$requested active")
+            } else {
+                updateMicSummary()
+            }
+        }
+        return created
+    }
+
+    private fun releaseInputStreams(streams: List<MicStream>) {
+        for (s in streams) {
+            try { s.record.stop() } catch (_: Exception) {}
+            try { s.record.release() } catch (_: Exception) {}
         }
     }
 
@@ -278,11 +392,8 @@ class MainActivity : AppCompatActivity() {
         val minTrackBuf = AudioTrack.getMinBufferSize(sampleRate, channelOut, encoding)
         val bufferSize = maxOf(minRecBuf, minTrackBuf, 1024)
 
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate, channelIn, encoding, bufferSize
-        )
-        applySelectedMicRouting()
+        refreshCandidateMics()
+        activeStreams = buildInputStreams(sampleRate, channelIn, encoding, bufferSize)
 
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -302,55 +413,83 @@ class MainActivity : AppCompatActivity() {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        audioRecord?.startRecording()
         audioTrack?.play()
         isRunning = true
 
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+
         recordingThread = Thread {
-            val buffer = ShortArray(bufferSize / 2)
+            val mixedBuffer = ShortArray(bufferSize / 2)
             val outputBuffer = ShortArray(bufferSize / 2)
 
             while (isRunning) {
-                val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
-                if (read > 0) {
-                    var sum = 0.0
-                    val currentGain = gainFactor
-                    val playOut = isWiredHeadsetConnected && !micMutedByUser
+                if (routingDirty) {
+                    routingDirty = false
+                    val oldStreams = activeStreams
+                    activeStreams = buildInputStreams(sampleRate, channelIn, encoding, bufferSize)
+                    releaseInputStreams(oldStreams)
+                }
 
-                    for (i in 0 until read) {
-                        val sample = if (micMutedByUser) 0.0 else buffer[i].toDouble()
-                        sum += sample * sample
+                val streams = activeStreams
+                if (streams.isEmpty()) {
+                    try { Thread.sleep(50) } catch (_: InterruptedException) {}
+                    continue
+                }
 
-                        if (playOut) {
-                            var amplified = (sample * currentGain).toInt()
-                            if (amplified > Short.MAX_VALUE) amplified = Short.MAX_VALUE.toInt()
-                            if (amplified < Short.MIN_VALUE) amplified = Short.MIN_VALUE.toInt()
-                            outputBuffer[i] = amplified.toShort()
-                        } else {
-                            outputBuffer[i] = 0
+                var framesRead = 0
+                val streamCount = streams.size
+                for (i in mixedBuffer.indices) mixedBuffer[i] = 0
+
+                for (s in streams) {
+                    val read = s.record.read(s.buffer, 0, s.buffer.size)
+                    if (read > 0) {
+                        if (read > framesRead) framesRead = read
+                        for (i in 0 until read) {
+                            val acc = mixedBuffer[i].toInt() + (s.buffer[i].toInt() / streamCount)
+                            mixedBuffer[i] = acc.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                         }
                     }
+                }
 
-                    if (playOut) {
-                        audioTrack?.write(outputBuffer, 0, read)
+                if (framesRead > 0) {
+                    var sum = 0.0
+                    for (i in 0 until framesRead) {
+                        val sample = mixedBuffer[i].toDouble()
+                        sum += sample * sample
                     }
 
-                    val rms = sqrt(sum / read)
+                    val rms = sqrt(sum / framesRead)
                     val db = if (rms > 1.0) {
                         (20.0 * log10(rms)).toFloat().coerceIn(0f, 100f)
                     } else 0f
 
-                    runOnUiThread {
-                        gaugeView.setDecibels(db)
-                        tvDbValue.text = "${db.toInt()} dB"
-                        tvDbValue.setTextColor(
-                            when {
-                                db < 35 -> Color.parseColor("#00E676")
-                                db < 65 -> Color.parseColor("#FFEA00")
-                                db < 80 -> Color.parseColor("#FF9100")
-                                else -> Color.parseColor("#FF1744")
-                            }
-                        )
+                    val currentGain = gainFactor
+                    val gateThreshold = noiseGateDb
+                    val passGate = db >= gateThreshold
+                    val playOut = isWiredHeadsetConnected && !masterMuted && passGate
+
+                    if (playOut) {
+                        for (i in 0 until framesRead) {
+                            val amplified = (mixedBuffer[i].toDouble() * currentGain).toInt()
+                            outputBuffer[i] = amplified.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                        audioTrack?.write(outputBuffer, 0, framesRead)
+                    }
+
+                    if (powerManager.isInteractive) {
+                        runOnUiThread {
+                            gaugeView.setDecibels(db)
+                            tvDbValue.text = "${db.toInt()} dB"
+                            tvDbValue.setTextColor(
+                                when {
+                                    !passGate -> Color.GRAY
+                                    db < 35 -> Color.parseColor("#00E676")
+                                    db < 65 -> Color.parseColor("#FFEA00")
+                                    db < 80 -> Color.parseColor("#FF9100")
+                                    else -> Color.parseColor("#FF1744")
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -363,20 +502,21 @@ class MainActivity : AppCompatActivity() {
         try {
             recordingThread?.join(500)
         } catch (_: InterruptedException) {}
-        audioRecord?.stop()
-        audioRecord?.release()
-        audioRecord = null
-        audioTrack?.stop()
-        audioTrack?.release()
+
+        releaseInputStreams(activeStreams)
+        activeStreams = emptyList()
+
+        try { audioTrack?.stop() } catch (_: Exception) {}
+        try { audioTrack?.release() } catch (_: Exception) {}
         audioTrack = null
     }
 
     override fun onResume() {
         super.onResume()
-        registerReceiver(headsetReceiver, IntentFilter(AudioManager.ACTION_HEADSET_PLUG))
+        registerHeadsetReceiverIfNeeded()
         checkInitialHeadsetState()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
+            == PackageManager.PERMISSION_GRANTED && !isRunning
         ) {
             startAudioEngine()
         }
@@ -384,9 +524,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        try {
-            unregisterReceiver(headsetReceiver)
-        } catch (_: Exception) {}
+        // Intentionally keep audio engine running when screen turns off.
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (receiverRegistered) {
+            try { unregisterReceiver(headsetReceiver) } catch (_: Exception) {}
+            receiverRegistered = false
+        }
         stopAudioEngine()
     }
 }

@@ -17,8 +17,10 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -91,6 +93,7 @@ class MainActivity : AppCompatActivity() {
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+        wrapLayoutInScrollView()
         addExtraControls()
         refreshCandidateMics()
         registerHeadsetReceiverIfNeeded()
@@ -108,16 +111,36 @@ class MainActivity : AppCompatActivity() {
         checkPermissionAndStart()
     }
 
+    private fun wrapLayoutInScrollView() {
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content) ?: return
+        if (contentRoot.childCount == 0) return
+        val existingRoot = contentRoot.getChildAt(0)
+        if (existingRoot is ScrollView) return
+
+        contentRoot.removeView(existingRoot)
+        val scrollView = ScrollView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFillViewport = true
+            setBackgroundColor(Color.BLACK)
+        }
+        scrollView.addView(existingRoot)
+        contentRoot.addView(scrollView)
+    }
+
     private fun addExtraControls() {
         val root = tvMicInfo.parent as? LinearLayout ?: return
-        val micIndex = root.indexOfChild(tvMicInfo)
+        root.setPadding(24, 16, 24, 48)
 
+        val micIndex = root.indexOfChild(tvMicInfo)
         val micRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 14 }
+            ).apply { topMargin = 10 }
         }
 
         btnSelectMics = Button(this).apply {
@@ -152,13 +175,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(micRow, (micIndex + 1).coerceAtMost(root.childCount))
 
         tvGateLabel = TextView(this).apply {
-            text = "Noise Gate (Mute below): ${noiseGateDb.toInt()} dB"
+            text = "Noise Gate (0-100 dB): ${noiseGateDb.toInt()} dB"
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = 17f
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 20 }
+            ).apply { topMargin = 16 }
         }
 
         seekGateDb = SeekBar(this).apply {
@@ -167,11 +190,11 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 8 }
+            ).apply { topMargin = 8; bottomMargin = 24 }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     noiseGateDb = progress.toFloat()
-                    tvGateLabel.text = "Noise Gate (Mute below): ${progress} dB"
+                    tvGateLabel.text = "Noise Gate (0-100 dB): ${progress} dB"
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
@@ -231,11 +254,10 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Toggle Mics (Multi-select)")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                val id = candidateMics[which].id
                 if (isChecked) {
-                    enabledMicIds.add(id)
+                    enabledMicIds.add(candidateMics[which].id)
                 } else {
-                    enabledMicIds.remove(id)
+                    enabledMicIds.remove(candidateMics[which].id)
                 }
             }
             .setPositiveButton("Apply") { _, _ ->
@@ -309,7 +331,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildInputStreams(sampleRate: Int, channelIn: Int, encoding: Int, bufferSize: Int): List<MicStream> {
+    private fun createRecordForSource(
+        source: Int,
+        sampleRate: Int,
+        channelIn: Int,
+        encoding: Int,
+        bufferSize: Int,
+        device: AudioDeviceInfo?
+    ): AudioRecord? {
+        return try {
+            val rec = AudioRecord(source, sampleRate, channelIn, encoding, bufferSize)
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                return null
+            }
+            if (device != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                rec.setPreferredDevice(device)
+            }
+            rec.startRecording()
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                rec.stop()
+                rec.release()
+                return null
+            }
+            rec
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildInputStreams(
+        sampleRate: Int,
+        channelIn: Int,
+        encoding: Int,
+        bufferSize: Int
+    ): List<MicStream> {
         val created = ArrayList<MicStream>()
         val selectedDevices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             candidateMics.filter { enabledMicIds.contains(it.id) }
@@ -318,51 +374,47 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (selectedDevices.isEmpty()) {
-            val fallback = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
-            if (fallback.state == AudioRecord.STATE_INITIALIZED) {
-                fallback.startRecording()
+            val fallback = createRecordForSource(
+                MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize, null
+            )
+            if (fallback != null) {
                 created.add(MicStream(-1, fallback, ShortArray(bufferSize / 2)))
-            } else {
-                fallback.release()
             }
             return created
         }
 
-        for (device in selectedDevices) {
-            try {
-                val rec = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    rec.release()
-                    continue
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    rec.setPreferredDevice(device)
-                }
-                rec.startRecording()
-                created.add(MicStream(device.id, rec, ShortArray(bufferSize / 2)))
-            } catch (_: Exception) {
-                // Some HALs allow only one concurrent AudioRecord stream.
+        val sourcesToTry = listOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.CAMCORDER,
+            MediaRecorder.AudioSource.UNPROCESSED
+        )
+
+        for ((idx, device) in selectedDevices.withIndex()) {
+            var opened: AudioRecord? = null
+            val orderedSources = if (idx == 0) sourcesToTry else sourcesToTry.drop(1) + sourcesToTry.first()
+            for (src in orderedSources) {
+                opened = createRecordForSource(src, sampleRate, channelIn, encoding, bufferSize, device)
+                if (opened != null) break
+            }
+            if (opened != null) {
+                created.add(MicStream(device.id, opened, ShortArray(bufferSize / 2)))
             }
         }
 
         if (created.isEmpty()) {
-            val fallback = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
-            if (fallback.state == AudioRecord.STATE_INITIALIZED) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    fallback.setPreferredDevice(selectedDevices.first())
-                }
-                fallback.startRecording()
+            val fallback = createRecordForSource(
+                MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize, selectedDevices.first()
+            )
+            if (fallback != null) {
                 created.add(MicStream(selectedDevices.first().id, fallback, ShortArray(bufferSize / 2)))
-            } else {
-                fallback.release()
             }
         }
 
         val requested = selectedDevices.size
-        val opened = created.size
+        val openedCount = created.size
         runOnUiThread {
-            if (requested > 1 && opened < requested) {
-                updateMicSummary("HAL limit: $opened/$requested active")
+            if (requested > 1 && openedCount < requested) {
+                updateMicSummary("HAL single-stream limit: $openedCount/$requested")
             } else {
                 updateMicSummary()
             }
@@ -419,7 +471,7 @@ class MainActivity : AppCompatActivity() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
         recordingThread = Thread {
-            val mixedBuffer = ShortArray(bufferSize / 2)
+            val mixedSum = IntArray(bufferSize / 2)
             val outputBuffer = ShortArray(bufferSize / 2)
 
             while (isRunning) {
@@ -437,28 +489,37 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 var framesRead = 0
-                val streamCount = streams.size
-                for (i in mixedBuffer.indices) mixedBuffer[i] = 0
+                var contributingStreams = 0
+                for (i in mixedSum.indices) mixedSum[i] = 0
 
                 for (s in streams) {
                     val read = s.record.read(s.buffer, 0, s.buffer.size)
                     if (read > 0) {
-                        if (read > framesRead) framesRead = read
+                        var nonZero = false
                         for (i in 0 until read) {
-                            val acc = mixedBuffer[i].toInt() + (s.buffer[i].toInt() / streamCount)
-                            mixedBuffer[i] = acc.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            val v = s.buffer[i].toInt()
+                            mixedSum[i] += v
+                            if (v != 0) nonZero = true
                         }
+                        if (nonZero || contributingStreams == 0) {
+                            contributingStreams++
+                        }
+                        if (read > framesRead) framesRead = read
                     }
                 }
 
                 if (framesRead > 0) {
-                    var sum = 0.0
+                    val divisor = contributingStreams.coerceAtLeast(1)
+                    var energySum = 0.0
                     for (i in 0 until framesRead) {
-                        val sample = mixedBuffer[i].toDouble()
-                        sum += sample * sample
+                        val mixedSample = (mixedSum[i] / divisor)
+                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        outputBuffer[i] = mixedSample.toShort()
+                        val d = mixedSample.toDouble()
+                        energySum += d * d
                     }
 
-                    val rms = sqrt(sum / framesRead)
+                    val rms = sqrt(energySum / framesRead)
                     val db = if (rms > 1.0) {
                         (20.0 * log10(rms)).toFloat().coerceIn(0f, 100f)
                     } else 0f
@@ -470,8 +531,10 @@ class MainActivity : AppCompatActivity() {
 
                     if (playOut) {
                         for (i in 0 until framesRead) {
-                            val amplified = (mixedBuffer[i].toDouble() * currentGain).toInt()
-                            outputBuffer[i] = amplified.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            val amplified = (outputBuffer[i].toDouble() * currentGain).toInt()
+                            outputBuffer[i] = amplified
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                .toShort()
                         }
                         audioTrack?.write(outputBuffer, 0, framesRead)
                     }
@@ -524,7 +587,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Intentionally keep audio engine running when screen turns off.
     }
 
     override fun onDestroy() {

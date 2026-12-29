@@ -299,7 +299,7 @@ class MainActivity : AppCompatActivity() {
         val activeCount = enabledMicIds.size
         val stateText = if (masterMuted) "MUTED" else "ACTIVE"
         val suffix = if (extra != null) " | $extra" else ""
-        tvMicInfo.text = "Mics: $total \vert{} Selected:$activeCount | $stateText$suffix"
+        tvMicInfo.text = "Mics: $total | Selected: $activeCount | $stateText$suffix"
     }
 
     private fun showMultiMicDialog() {
@@ -526,4 +526,136 @@ class MainActivity : AppCompatActivity() {
                     .build()
             )
             .setBufferSizeInBytes(bufferSize)
-            .setTransferMode
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        audioTrack?.play()
+        isRunning = true
+
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+
+        recordingThread = Thread {
+            val mixedSum = IntArray(bufferSize / 2)
+            val outputBuffer = ShortArray(bufferSize / 2)
+
+            while (isRunning) {
+                if (routingDirty) {
+                    routingDirty = false
+                    val oldStreams = activeStreams
+                    activeStreams = buildInputStreams(sampleRate, channelIn, encoding, bufferSize)
+                    releaseInputStreams(oldStreams)
+                }
+
+                val streams = activeStreams
+                if (streams.isEmpty()) {
+                    try { Thread.sleep(50) } catch (_: InterruptedException) {}
+                    continue
+                }
+
+                var framesRead = 0
+                var contributingStreams = 0
+                for (i in mixedSum.indices) mixedSum[i] = 0
+
+                for (s in streams) {
+                    val read = s.record.read(s.buffer, 0, s.buffer.size)
+                    if (read > 0) {
+                        var nonZero = false
+                        for (i in 0 until read) {
+                            val v = s.buffer[i].toInt()
+                            mixedSum[i] += v
+                            if (v != 0) nonZero = true
+                        }
+                        if (nonZero || contributingStreams == 0) {
+                            contributingStreams++
+                        }
+                        if (read > framesRead) framesRead = read
+                    }
+                }
+
+                if (framesRead > 0) {
+                    val divisor = contributingStreams.coerceAtLeast(1)
+                    var energySum = 0.0
+                    val currentGain = gainFactor.toDouble()
+                    val playOut = isWiredHeadsetConnected && !masterMuted
+
+                    for (i in 0 until framesRead) {
+                        val mixed = (mixedSum[i] / divisor).toDouble()
+                        energySum += mixed * mixed
+                        if (playOut) {
+                            val amplified = (mixed * currentGain)
+                                .toInt()
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            outputBuffer[i] = amplified.toShort()
+                        }
+                    }
+
+                    if (playOut) {
+                        audioTrack?.write(outputBuffer, 0, framesRead)
+                    }
+
+                    val rms = sqrt(energySum / framesRead)
+                    val db = if (rms > 1.0) {
+                        (20.0 * log10(rms)).toFloat().coerceIn(0f, 100f)
+                    } else 0f
+
+                    if (powerManager.isInteractive) {
+                        runOnUiThread {
+                            gaugeView.setDecibels(db)
+                            tvDbValue.text = "${db.toInt()} dB"
+                            tvDbValue.setTextColor(
+                                when {
+                                    db < 35 -> Color.parseColor("#00E676")
+                                    db < 65 -> Color.parseColor("#FFEA00")
+                                    db < 80 -> Color.parseColor("#FF9100")
+                                    else -> Color.parseColor("#FF1744")
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        recordingThread?.start()
+    }
+
+    private fun stopAudioEngine() {
+        isRunning = false
+        try {
+            recordingThread?.join(500)
+        } catch (_: InterruptedException) {}
+
+        releaseInputStreams(activeStreams)
+        activeStreams = emptyList()
+
+        try { audioTrack?.stop() } catch (_: Exception) {}
+        try { audioTrack?.release() } catch (_: Exception) {}
+        audioTrack = null
+    }
+
+    override fun onResume() {
+        super.onResume()
+        registerHeadsetReceiverIfNeeded()
+        checkInitialHeadsetState()
+        updateBgPermissionButtonState()
+        acquireWakeLock()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED && !isRunning
+        ) {
+            startAudioEngine()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (receiverRegistered) {
+            try { unregisterReceiver(headsetReceiver) } catch (_: Exception) {}
+            receiverRegistered = false
+        }
+        stopAudioEngine()
+        releaseWakeLock()
+    }
+}

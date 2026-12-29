@@ -44,6 +44,9 @@ class MainActivity : AppCompatActivity() {
                 val state = intent.getIntExtra("state", -1)
                 isWiredHeadsetConnected = (state == 1)
                 updateHeadsetUI()
+                if (isRunning) {
+                    applyBuiltinMicRouting()
+                }
             }
         }
     }
@@ -61,11 +64,7 @@ class MainActivity : AppCompatActivity() {
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val mics = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-            tvMicInfo.text = "تعداد میکروفون‌های داخلی شناسایی‌شده: ${mics.size}"
-        }
+        updateMicCountLabel()
 
         seekGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -77,6 +76,38 @@ class MainActivity : AppCompatActivity() {
         })
 
         checkPermissionAndStart()
+    }
+
+    private fun updateMicCountLabel(extraStatus: String? = null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val mics = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            val base = "میکروفون داخلی: ${mics.size} عدد"
+            tvMicInfo.text = if (extraStatus != null) "$base | $extraStatus" else base
+        }
+    }
+
+    private fun applyBuiltinMicRouting(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        val record = audioRecord ?: return false
+
+        val builtinMic = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+
+        return if (builtinMic != null) {
+            val ok = record.setPreferredDevice(builtinMic)
+            runOnUiThread {
+                updateMicCountLabel(
+                    if (ok) "قفل روی بدنه فعال" else "گوشی قفل بدنه را رد کرد"
+                )
+            }
+            ok
+        } else {
+            runOnUiThread {
+                updateMicCountLabel("میکروفون داخلی یافت نشد")
+            }
+            false
+        }
     }
 
     private fun checkPermissionAndStart() {
@@ -121,7 +152,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateHeadsetUI() {
         runOnUiThread {
             if (isWiredHeadsetConnected) {
-                tvHeadsetStatus.text = "جک ۳.۵ متصل است — تقویت صدا فعال"
+                tvHeadsetStatus.text = "جک ۳.۵ متصل است — خروجی هدست، ورودی بدنه"
                 tvHeadsetStatus.setTextColor(Color.parseColor("#00E676"))
             } else {
                 tvHeadsetStatus.text = "جک ۳.۵ قطع است — خروجی صدا مسدود شد (جلوگیری از سوت)"
@@ -149,6 +180,7 @@ class MainActivity : AppCompatActivity() {
             MediaRecorder.AudioSource.MIC,
             sampleRate, channelIn, encoding, bufferSize
         )
+        applyBuiltinMicRouting()
 
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(

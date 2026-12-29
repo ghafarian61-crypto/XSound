@@ -10,8 +10,11 @@ import android.graphics.Color
 import android.media.*
 import android.os.Build
 import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,6 +39,12 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isWiredHeadsetConnected = false
     @Volatile private var gainFactor = 2f
 
+    private var candidateMics: List<AudioDeviceInfo> = emptyList()
+    private var selectedMicId: Int? = null
+    private var micMutedByUser = false
+    private lateinit var btnSelectMic: Button
+    private lateinit var btnToggleMic: Button
+
     private val PERMISSION_CODE = 1001
 
     private val headsetReceiver = object : BroadcastReceiver() {
@@ -45,7 +54,7 @@ class MainActivity : AppCompatActivity() {
                 isWiredHeadsetConnected = (state == 1)
                 updateHeadsetUI()
                 if (isRunning) {
-                    applyBuiltinMicRouting()
+                    applySelectedMicRouting()
                 }
             }
         }
@@ -64,7 +73,8 @@ class MainActivity : AppCompatActivity() {
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        updateMicCountLabel()
+        addMicControlsToLayout()
+        refreshCandidateMics()
 
         seekGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -78,34 +88,119 @@ class MainActivity : AppCompatActivity() {
         checkPermissionAndStart()
     }
 
+    private fun addMicControlsToLayout() {
+        val root = tvMicInfo.parent as? LinearLayout ?: return
+        val index = root.indexOfChild(tvMicInfo)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 16 }
+        }
+
+        btnSelectMic = Button(this).apply {
+            text = "انتخاب میکروفون"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#263238"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8
+            }
+            setOnClickListener { showMicPickerDialog() }
+        }
+
+        btnToggleMic = Button(this).apply {
+            text = "قطع میکروفون"
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#00E676"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 8
+            }
+            setOnClickListener {
+                micMutedByUser = !micMutedByUser
+                btnToggleMic.text = if (micMutedByUser) "روشن کردن میکروفون" else "قطع میکروفون"
+                btnToggleMic.setBackgroundColor(
+                    if (micMutedByUser) Color.parseColor("#FF5252") else Color.parseColor("#00E676")
+                )
+                updateMicCountLabel(if (micMutedByUser) "خاموش توسط کاربر" else "فعال")
+            }
+        }
+
+        row.addView(btnSelectMic)
+        row.addView(btnToggleMic)
+        root.addView(row, (index + 1).coerceAtMost(root.childCount))
+    }
+
+    private fun micTypeName(type: Int): String = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "میکروفون داخلی"
+        AudioDeviceInfo.TYPE_CAMCORDER -> "میکروفون فیلم‌برداری"
+        AudioDeviceInfo.TYPE_TELEPHONY -> "میکروفون مکالمه"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "میکروفون USB"
+        else -> "ورودی ($type)"
+    }
+
+    private fun refreshCandidateMics() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            candidateMics = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { it.type != AudioDeviceInfo.TYPE_WIRED_HEADSET }
+            if (selectedMicId == null || candidateMics.none { it.id == selectedMicId }) {
+                selectedMicId = candidateMics.firstOrNull()?.id
+            }
+            val current = candidateMics.firstOrNull { it.id == selectedMicId }
+            val label = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "یافت نشد"
+            tvMicInfo.text = "میکروفون‌های بدنه: ${candidateMics.size} | فعال: $label"
+        }
+    }
+
+    private fun showMicPickerDialog() {
+        refreshCandidateMics()
+        if (candidateMics.isEmpty()) return
+
+        val items = candidateMics.map { mic ->
+            val mark = if (mic.id == selectedMicId) " [فعال]" else ""
+            "${micTypeName(mic.type)} (ID: ${mic.id}, addr: ${mic.address.ifEmpty { "-" }})$mark"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("انتخاب میکروفون (بدون هدفون)")
+            .setItems(items) { _, which ->
+                val chosen = candidateMics[which]
+                selectedMicId = chosen.id
+                micMutedByUser = false
+                btnToggleMic.text = "قطع میکروفون"
+                btnToggleMic.setBackgroundColor(Color.parseColor("#00E676"))
+                applySelectedMicRouting()
+            }
+            .show()
+    }
+
     private fun updateMicCountLabel(extraStatus: String? = null) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val mics = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-            val base = "میکروفون داخلی: ${mics.size} عدد"
+            val current = candidateMics.firstOrNull { it.id == selectedMicId }
+            val name = current?.let { "${micTypeName(it.type)} #${it.id}" } ?: "نامشخص"
+            val base = "میکروفون‌ها: ${candidateMics.size} | $name"
             tvMicInfo.text = if (extraStatus != null) "$base | $extraStatus" else base
         }
     }
 
-    private fun applyBuiltinMicRouting(): Boolean {
+    private fun applySelectedMicRouting(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        refreshCandidateMics()
         val record = audioRecord ?: return false
 
-        val builtinMic = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val targetMic = candidateMics.firstOrNull { it.id == selectedMicId }
+            ?: candidateMics.firstOrNull()
 
-        return if (builtinMic != null) {
-            val ok = record.setPreferredDevice(builtinMic)
+        return if (targetMic != null) {
+            selectedMicId = targetMic.id
+            val ok = record.setPreferredDevice(targetMic)
             runOnUiThread {
-                updateMicCountLabel(
-                    if (ok) "قفل روی بدنه فعال" else "گوشی قفل بدنه را رد کرد"
-                )
+                updateMicCountLabel(if (ok) "قفل شد" else "رد شد توسط گوشی")
             }
             ok
         } else {
-            runOnUiThread {
-                updateMicCountLabel("میکروفون داخلی یافت نشد")
-            }
+            runOnUiThread { updateMicCountLabel("میکروفونی یافت نشد") }
             false
         }
     }
@@ -180,7 +275,7 @@ class MainActivity : AppCompatActivity() {
             MediaRecorder.AudioSource.MIC,
             sampleRate, channelIn, encoding, bufferSize
         )
-        applyBuiltinMicRouting()
+        applySelectedMicRouting()
 
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -213,10 +308,10 @@ class MainActivity : AppCompatActivity() {
                 if (read > 0) {
                     var sum = 0.0
                     val currentGain = gainFactor
-                    val playOut = isWiredHeadsetConnected
+                    val playOut = isWiredHeadsetConnected && !micMutedByUser
 
                     for (i in 0 until read) {
-                        val sample = buffer[i].toDouble()
+                        val sample = if (micMutedByUser) 0.0 else buffer[i].toDouble()
                         sum += sample * sample
 
                         if (playOut) {
